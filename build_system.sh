@@ -44,19 +44,6 @@ if [ "$(uname -m)" = "x86_64" ]; then
   docker run --rm --privileged tonistiigi/binfmt --install all
 fi
 
-# Check agnos-builder Dockerfile
-export DOCKER_BUILDKIT=1
-docker buildx build -f Dockerfile.agnos --check $DIR
-
-# Start build and create container
-echo "Building agnos-builder docker image"
-BUILD="docker buildx build --load"
-if [ ! -z "$NS" ]; then
-  BUILD="nsc build --load"
-fi
-$BUILD -f Dockerfile.agnos -t agnos-builder $DIR --build-arg UBUNTU_BASE_IMAGE=$UBUNTU_FILE --platform=linux/arm64
-echo "Creating agnos-builder container"
-CONTAINER_ID=$(docker container create --entrypoint /bin/bash agnos-builder:latest)
 
 # Check agnos-meta-builder Dockerfile
 docker buildx build --load -f Dockerfile.builder --check $DIR \
@@ -70,8 +57,11 @@ docker buildx build --load -f Dockerfile.builder -t agnos-meta-builder $DIR \
   --build-arg UNAME=$(id -nu) \
   --build-arg UID=$(id -u) \
   --build-arg GID=$(id -g)
-echo "Starting agnos-meta-builder container"
-MOUNT_CONTAINER_ID=$(docker run -d --privileged -v $DIR:$DIR agnos-meta-builder)
+
+echo "Starting agnos-meta-builder container with docker capabilities"
+DOCKER_HOST=$(docker context inspect --format '{{ .Endpoints.docker.Host }}')
+DOCKER_SOCK=${DOCKER_HOST#unix://}
+MOUNT_CONTAINER_ID=$(docker run -d --privileged -v $DOCKER_SOCK:/var/run/docker.sock -v $DIR:$DIR agnos-meta-builder)
 
 # Cleanup containers on possible exit
 trap "echo \"Cleaning up containers:\"; \
@@ -101,10 +91,25 @@ trap "exec_as_root umount -l $ROOTFS_DIR &> /dev/null || true; \
 echo \"Cleaning up containers:\"; \
 docker container rm -f $CONTAINER_ID $MOUNT_CONTAINER_ID" EXIT
 
-# Extract image
-echo "Extracting docker image"
-docker container export -o $BUILD_DIR/filesystem.tar $CONTAINER_ID
-exec_as_root tar -xf $BUILD_DIR/filesystem.tar -C $ROOTFS_DIR > /dev/null
+# Check agnos-builder Dockerfile
+export DOCKER_BUILDKIT=1
+docker buildx build -f Dockerfile.agnos --check $DIR
+
+# Start angnos-builder build and extract image
+echo "Building agnos-builder docker image"
+BUILD="docker buildx build "
+if [ ! -z "$NS" ]; then
+  BUILD="nsc build "
+fi
+exec_as_root bash -lc '
+  docker buildx build \
+    -f "'"$DIR"'/Dockerfile.agnos" \
+    "'"$DIR"'" \
+    --build-arg UBUNTU_BASE_IMAGE="'"$UBUNTU_FILE"'" \
+    --platform=linux/arm64 \
+    --output type=tar,dest=- \
+  | tar -xpf - -C "'"$ROOTFS_DIR"'" >/dev/null
+'
 
 # Avoid detecting as container
 echo "Removing .dockerenv file"
